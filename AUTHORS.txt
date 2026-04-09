@@ -1,0 +1,7 @@
+Team:
+
+UPV Maths
+
+Authors:
+
+Jorge Reig Aquino (Student at Universidad Politecnica de Valencia)

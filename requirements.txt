@@ -5,3 +5,9 @@ pandas==2.2.2
 scikit-learn==1.6.0
 scipy==1.13.1
 tqdm==4.67.1
+
+# SleepFM encoder (congelado) + head ligero: añadidos sobre la base del ejemplo oficial,
+# versiones pineadas a las ya validadas en el estudio de ablaciones (mismo entorno conda).
+torch==2.12.0
+mne==1.12.1
+einops==0.8.2

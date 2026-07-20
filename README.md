@@ -1,10 +1,26 @@
-# Python example code for the George B. Moody PhysioNet Challenge 2026
+# UPV Maths — George B. Moody PhysioNet Challenge 2026
+
+## Nuestro modelo
+
+`team_code.py` porta `K8_bas_caisr_stage_both`, el modelo mas estable large<->small
+del estudio de ablaciones sobre SleepFM del TFG (ver `MODEL_CONFIG` al principio del
+fichero para el punto de configuracion): un encoder SetTransformer congelado
+(vendorizado en `sleepfm_vendor/`, nunca se reentrena) que embebe la banda EEG (BAS)
+por ventanas de 5s, pooling por fase de sueno CAISR (`sleepfm_vendor/encoder.py`),
+mas demografia (edad/sexo) e indices clinicos derivados de CAISR
+(`sleepfm_vendor/caisr_features.py`), alimentando un head MLP ligero que es lo unico
+que `train_model` reentrena. Nunca lee `human_annotations/` (ausentes en
+validation/test del reto).
+
+`train_model.py`, `run_model.py`, `helper_code.py`, `channel_table.csv` y el
+`Dockerfile` son las versiones sin editar del repo de ejemplo oficial
+(physionetchallenges/python-example-2026) -- no tocar.
+
+---
 
 ## What's in this repository?
 
 This repository contains a simple example that illustrates how to format a Python entry for the [George B. Moody PhysioNet Challenge 2026](https://physionetchallenges.org/2026/). If you are participating in the 2026 Challenge, then we recommend using this repository as a template for your entry. You can remove some of the code, reuse other code, and add new code to create your entry. You do not need to use the models, features, and/or libraries in this example for your entry. We encourage a diversity of approaches to the Challenges.
-
-For this example, we implemented a random forest model with several simple features. (This simple example is **not** designed to perform well, so you should **not** use it as a baseline for your approach's performance.) You can try it by running the following commands on the Challenge training set. If you are using a relatively recent personal computer, then you should be able to run these commands from start to finish on a small subset (1000 records) of the training data in a few minutes or less.
 
 ## How do I run these scripts?
 

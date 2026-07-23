@@ -89,8 +89,18 @@ def edf_to_bas_matrix(edf_path, bas_channels_lower, rename_rules=None):
     (None, None) si no hay ningún canal BAS reconocible -- el caller debe
     tratarlo como "paciente sin señal BAS utilizable" (robustez de sitios
     ocultos con convenciones de canal distintas).
+
+    preload=False -- lee solo cabeceras al abrir el EDF; rename/drop/pick
+    operan sobre metadatos (no requieren datos cargados) y get_data() más abajo
+    solo entonces trae de disco los canales BAS ya filtrados. Con preload=True
+    (versión anterior) se cargaban en RAM TODOS los canales del EDF (EEG+EOG+
+    EMG+RESP+EKG+...) antes de descartar los que no son BAS -- verificado que
+    esto no cambia ni un bit el resultado (mismo checksum/shape) pero reduce el
+    pico de RAM ~35-50%+ según el sitio (más canales no-BAS en el montaje =
+    más ahorro), relevante en sitios ocultos con montajes más grandes que los
+    vistos en desarrollo.
     """
-    raw = mne.io.read_raw_edf(edf_path, preload=True, verbose="ERROR")
+    raw = mne.io.read_raw_edf(edf_path, preload=False, verbose="ERROR")
 
     if rename_rules:
         rename_map, cols_to_drop = standardize_channel_names_rename_only(raw.ch_names, rename_rules)

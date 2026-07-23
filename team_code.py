@@ -222,7 +222,14 @@ def train_model(data_folder, model_folder, verbose):
 
     payload = {
         "prior_only": False,
-        "head_state_dict": best_state,
+        # .cpu() explícito: si train_model corre en una máquina con GPU visible,
+        # best_state queda con tensores CUDA -- joblib los serializaría tal cual, y
+        # load_model() (sin try/except, a diferencia del bucle por paciente de
+        # run_model) crashearía con RuntimeError al deserializar en un entorno de
+        # Inference sin GPU disponible, tumbando TODO el proceso antes de predecir
+        # un solo paciente. Guardar siempre en CPU es portable en ambas direcciones
+        # (head.to(device) en load_model ya reubica al device que haya disponible).
+        "head_state_dict": {k: v.cpu() for k, v in best_state.items()},
         "in_dim": IN_DIM,
         "hidden_dims": MODEL_CONFIG["hidden_dims"],
         "dropout": MODEL_CONFIG["dropout"],
@@ -247,22 +254,35 @@ def train_model(data_folder, model_folder, verbose):
 def load_model(model_folder, verbose):
     """Carga el head + scalers producidos por train_model, y referencia el
     encoder SleepFM vendorizado (best.pt) -- SIEMPRE congelado, NUNCA se guarda
-    ni se recarga desde model_folder."""
+    ni se recarga desde model_folder.
+
+    run_model.py llama a esta función UNA vez, sin try/except alrededor (a
+    diferencia del bucle por paciente de run_model(), que sí está protegido) --
+    cualquier excepcion aqui tumba TODA la inferencia antes de predecir un solo
+    paciente. Por eso todo el cuerpo (salvo el propio joblib.load) esta dentro
+    de un try/except: ante cualquier fallo inesperado (encoder corrupto,
+    mismatch de arquitectura, etc.) se degrada a un modelo prior-only en vez de
+    crashear el proceso entero -- mismo patron de robustez que run_model()."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     payload = joblib.load(os.path.join(model_folder, MODEL_FILENAME))
 
     if payload.get("prior_only"):
         return {"prior_only": True, "prior": payload["prior"], "threshold": payload.get("threshold", 0.5)}
 
-    encoder, samples_per_chunk = load_encoder(device)
-    channel_groups = load_channel_groups()
-    bas_channels_lower = {c.lower() for c in channel_groups["BAS"]}
-    rename_rules = load_channel_rename_rules(CHANNEL_TABLE_PATH)
+    try:
+        encoder, samples_per_chunk = load_encoder(device)
+        channel_groups = load_channel_groups()
+        bas_channels_lower = {c.lower() for c in channel_groups["BAS"]}
+        rename_rules = load_channel_rename_rules(CHANNEL_TABLE_PATH)
 
-    head = build_head(payload["in_dim"], payload["hidden_dims"], payload["dropout"])
-    head.load_state_dict(payload["head_state_dict"])
-    head.to(device)
-    head.eval()
+        head = build_head(payload["in_dim"], payload["hidden_dims"], payload["dropout"])
+        head.load_state_dict(payload["head_state_dict"])
+        head.to(device)
+        head.eval()
+    except Exception as e:
+        if verbose:
+            print(f"load_model: fallo reconstruyendo encoder/head ({e}) -- degradando a prior-only.")
+        return {"prior_only": True, "prior": payload.get("prior", 0.5), "threshold": payload.get("threshold", 0.5)}
 
     return {
         "prior_only": False,

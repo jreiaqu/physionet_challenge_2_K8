@@ -348,6 +348,14 @@ def run_model(model, record, data_folder, verbose):
         model["head"].eval()
         with torch.no_grad():
             probability_output = torch.sigmoid(model["head"](x_t)).item()
+        if not np.isfinite(probability_output):
+            # NaN/Inf no dispara ninguna excepcion (float('nan') es "valido" para
+            # is_number/is_boolean de helper_code.py, y NaN >= threshold es SIEMPRE
+            # False en Python) -- sin este chequeo, un NaN se cuela silenciosamente
+            # como una prediccion "valida" (False, nan) en vez de caer al prior.
+            # Se fuerza aqui para que el except de abajo lo capture igual que
+            # cualquier otro fallo de extraccion/inferencia.
+            raise ValueError(f"probability_output no finito: {probability_output}")
         binary_output = bool(probability_output >= model["threshold"])
         return binary_output, float(probability_output)
 

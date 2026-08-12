@@ -21,6 +21,7 @@ import os
 
 import joblib
 import numpy as np
+import pandas as pd
 import torch
 import torch.nn as nn
 from sklearn.metrics import roc_auc_score
@@ -38,6 +39,47 @@ from sleepfm_vendor.preprocessing import edf_to_bas_matrix, load_channel_rename_
 # se reusa para la robustez de nombres de canal en sitios ocultos, ver preprocessing.py.
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 CHANNEL_TABLE_PATH = os.path.join(_SCRIPT_DIR, "channel_table.csv")
+
+# Cache de demographics.csv por ruta -- helper_code.load_diagnoses()/load_demographics()
+# (oficiales, sin editar) hacen un pd.read_csv() COMPLETO en cada llamada, y se llaman
+# UNA VEZ POR PACIENTE (train_model: label+demo; run_model: demo, K8 usa demo_level="age_sex").
+# Con N pacientes eso es O(N) relecturas completas de un CSV de O(N) filas -> O(N^2),
+# riesgo real de timeout en un hidden set grande. _cached_label/_cached_demographics
+# replican exactamente la misma logica de filtrado (mismo mask, mismas excepciones,
+# mismo parseo) pero sobre un DataFrame cacheado en memoria en vez de releer el fichero.
+_demographics_cache = {}
+
+
+def _demographics_df(demographics_path):
+    df = _demographics_cache.get(demographics_path)
+    if df is None:
+        df = pd.read_csv(demographics_path)
+        _demographics_cache[demographics_path] = df
+    return df
+
+
+def _cached_label(demographics_path, patient_id):
+    """Misma logica que helper_code.load_diagnoses(), sobre el DataFrame cacheado."""
+    df = _demographics_df(demographics_path)
+    mask = df[HEADERS["bids_folder"]] == patient_id
+    if mask.sum() == 0:
+        raise ValueError(f"Patient ID {patient_id} not found in {demographics_path}.")
+    val = df.loc[mask, HEADERS["label"]].values[0]
+    if pd.isna(val):
+        raise ValueError(f"Cognitive Impairment diagnosis is missing for patient {patient_id}.")
+    if isinstance(val, str):
+        return 1 if str(val).casefold() == "true" else 0
+    return 1 if val else 0
+
+
+def _cached_demographics(demographics_path, patient_id, session_id):
+    """Misma logica que helper_code.load_demographics(), sobre el DataFrame cacheado."""
+    df = _demographics_df(demographics_path)
+    mask = (df[HEADERS["bids_folder"]] == patient_id) & (df[HEADERS["session_id"]] == session_id)
+    patient_data = df.loc[mask]
+    if not patient_data.empty:
+        return patient_data.iloc[0].to_dict()
+    return {}
 
 ################################################################################
 # Configuracion del modelo portado — UNICO punto a tocar para cambiar de fila
@@ -142,8 +184,8 @@ def train_model(data_folder, model_folder, verbose):
                 n_skipped += 1
                 continue
             bas_pooled, caisr = feats
-            label = load_diagnoses(demographics_path, patient_id)
-            demo = load_demographics(demographics_path, patient_id, session_id)
+            label = _cached_label(demographics_path, patient_id)
+            demo = _cached_demographics(demographics_path, patient_id, session_id)
             age = load_age(demo)
             age = 0.0 if np.isnan(age) else age
             sex = 1.0 if load_sex(demo) == "Female" else 0.0
@@ -333,7 +375,7 @@ def run_model(model, record, data_folder, verbose):
         demo_raw = np.zeros(0, dtype=np.float32)
         if DEMO_DIM > 0:
             demographics_path = os.path.join(data_folder, DEMOGRAPHICS_FILE)
-            demo = load_demographics(demographics_path, patient_id, session_id)
+            demo = _cached_demographics(demographics_path, patient_id, session_id)
             age = load_age(demo)
             age = 0.0 if np.isnan(age) else age
             sex = 1.0 if load_sex(demo) == "Female" else 0.0

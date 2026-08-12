@@ -25,14 +25,37 @@ helper_code.standardize_channel_names_rename_only usando channel_table.csv (el
 del reto, sin editar) -- captura alias que channel_groups.json no cubre por sí
 solo (p.ej. "F3:A2", "F3/M2", "EEG F3-A2", "ROC"/"LOC"), ya identificado en el
 estudio como la causa de embeddings casi-cero -> AUROC 0.50 silencioso.
+
+Lectura con edfio, NO con mne (cambio tras diagnóstico en datos reales de
+I0004, portado desde el repo hermano K5 tras confirmarse el mismo bug aquí):
+mne.io.read_raw_edf asigna un único `info["sfreq"]` a TODO el fichero -- el
+máximo de frecuencia nativa entre TODOS los canales, no solo los BAS --
+calculado al abrir el fichero, antes de cualquier pick/drop. En ficheros con
+canales ajenos a BAS a mayor frecuencia (visto en I0004: canales a 4Hz junto a
+otros a 256/512Hz, con el BAS real a una frecuencia nativa distinta de ambos),
+mne remuestrea el canal BAS a ese `sfreq` global (via scipy.signal.resample,
+FFT) ANTES de que _resample_channel() lo toque, así que "orig_rate" quedaba
+mal calculado y la señal ya venía alterada por un remuestreo no controlado.
+Confirmado en 22 pacientes reales (I0002/I0006/S0001/I0007: 22/22 casos donde
+el BAS coincidía con la frecuencia nativa real; I0004: 5/5 casos donde NO
+coincidía). edfio no homogeneiza -- expone la frecuencia nativa real por canal
+(`EdfSignal.sampling_frequency`), que es lo que necesita `_resample_channel`
+como `orig_rate` para replicar el preprocesado offline correctamente.
 """
-import mne
 import numpy as np
 from scipy.signal import butter, filtfilt
 
+import edfio
+
 from helper_code import load_rename_rules, standardize_channel_names_rename_only
 
-RESAMPLE_RATE = 256  # igual que embed_large_in_batches.py / fix_and_embed_missing_large.py
+RESAMPLE_RATE = 128  # frecuencia real de entrada del encoder (paper SleepFM: "resampling all
+# signals to 128 Hz... segmented into 5-s windows [640 muestras], which serve as the model's
+# fundamental input tokens... over a 5-min context window" -- coincide con config.json
+# (sampling_freq=128, patch_size=640 -> 5s, samples_per_chunk=38400 -> 5min). Antes estaba a
+# 256 (comentario que decia "igual que embed_large_in_batches.py"), lo cual desalineaba TODOS
+# los patches/chunks temporales del encoder (cada "5s virtual" pasaba a ser 2.5s reales) para
+# TODOS los pacientes de TODOS los sitios, no solo los que disparaban el bug de mne en I0004.
 
 
 def _safe_standardize(signal):
@@ -74,58 +97,50 @@ def load_channel_rename_rules(channel_table_csv):
 
 def edf_to_bas_matrix(edf_path, bas_channels_lower, rename_rules=None):
     """
-    Lee `edf_path` con mne (igual que el pipeline offline -- NO edfio, que aquí
-    resamplearía canales de EEG continuos sin problema, pero se mantiene mne por
-    paridad exacta con el preprocesado usado para entrenar best.pt).
+    Lee `edf_path` con edfio (lazy_load_data=True: cabecera al abrir, cada
+    canal se trae de disco solo al acceder a `.data`, igual de perezoso que la
+    versión anterior con mne). A diferencia de mne.io.read_raw_edf, edfio NO
+    homogeneiza la frecuencia de muestreo entre canales -- cada EdfSignal
+    conserva su `sampling_frequency` nativa real, imprescindible para que
+    `_resample_channel` reciba el `orig_rate` correcto (ver nota del modulo:
+    mne asignaba un sfreq global -- el maximo de TODO el fichero, no solo BAS --
+    que en sitios como I0004 no coincidia con la frecuencia nativa real del
+    BAS y lo remuestreaba de mas antes de que este codigo lo tocara).
 
     Si se da `rename_rules` (ver load_channel_rename_rules), primero estandariza
     los nombres de canal vía channel_table.csv (helper_code oficial) para
     capturar variantes de sitio que channel_groups.json no cubre. Luego se
-    queda solo con los canales cuyo nombre en minúsculas está en
+    queda solo con los canales cuyo nombre estandarizado en minúsculas está en
     `bas_channels_lower` (channel_groups.json["BAS"], ver encoder.py), y
-    resamplea/estandariza cada uno a RESAMPLE_RATE Hz.
+    resamplea/estandariza cada uno -- a su frecuencia nativa real -- a
+    RESAMPLE_RATE Hz.
 
     Devuelve (channel_names: list[str], matrix: np.ndarray (C, T) float32) o
     (None, None) si no hay ningún canal BAS reconocible -- el caller debe
     tratarlo como "paciente sin señal BAS utilizable" (robustez de sitios
     ocultos con convenciones de canal distintas).
-
-    preload=False -- lee solo cabeceras al abrir el EDF; rename/drop/pick
-    operan sobre metadatos (no requieren datos cargados) y get_data() más abajo
-    solo entonces trae de disco los canales BAS ya filtrados. Con preload=True
-    (versión anterior) se cargaban en RAM TODOS los canales del EDF (EEG+EOG+
-    EMG+RESP+EKG+...) antes de descartar los que no son BAS -- verificado que
-    esto no cambia ni un bit el resultado (mismo checksum/shape) pero reduce el
-    pico de RAM ~35-50%+ según el sitio (más canales no-BAS en el montaje =
-    más ahorro), relevante en sitios ocultos con montajes más grandes que los
-    vistos en desarrollo.
     """
-    raw = mne.io.read_raw_edf(edf_path, preload=False, verbose="ERROR")
+    edf = edfio.read_edf(edf_path, lazy_load_data=True)
+    orig_labels = list(edf.labels)
 
+    rename_map, cols_to_drop = {}, set()
     if rename_rules:
-        rename_map, cols_to_drop = standardize_channel_names_rename_only(raw.ch_names, rename_rules)
-        cols_to_drop = [c for c in cols_to_drop if c in raw.ch_names]
-        if cols_to_drop:
-            raw.drop_channels(cols_to_drop)
-        rename_map = {k: v for k, v in rename_map.items() if k in raw.ch_names}
-        if rename_map:
-            raw.rename_channels(rename_map)
-
-    keep = [ch for ch in raw.ch_names if ch.lower() in bas_channels_lower]
-    if not keep:
-        return None, None
-    raw.pick(keep)
-
-    signals = [raw.get_data(picks=[ch])[0] for ch in raw.ch_names]
-    sfreq = raw.info["sfreq"]
+        rename_map, drop_list = standardize_channel_names_rename_only(orig_labels, rename_rules)
+        cols_to_drop = {c for c in drop_list if c in orig_labels}
 
     names, resampled = [], []
     seen = set()
-    for ch, sig in zip(raw.ch_names, signals):
-        name = ch.lower()
+    for sig in edf.signals:
+        label = sig.label
+        if label in cols_to_drop:
+            continue
+        std_name = rename_map.get(label, label)
+        if std_name.lower() not in bas_channels_lower:
+            continue
+        name = std_name.lower()
         if name in seen:
             continue  # mismo criterio que _get_unique_name: nos quedamos con la 1a ocurrencia
-        r = _resample_channel(sig, sfreq)
+        r = _resample_channel(sig.data, sig.sampling_frequency)
         if r is None:
             continue
         seen.add(name)

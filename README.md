@@ -12,6 +12,11 @@ mas demografia (edad/sexo) e indices clinicos derivados de CAISR
 que `train_model` reentrena. Nunca lee `human_annotations/` (ausentes en
 validation/test del reto).
 
+Este repo es el envio K8. El envio K5 (`K5_bas_no_demo`, pooling estadistico
+parameter-free, sin demografia ni CAISR) vive en el repo hermano
+`TFG_Mates/Reto/physionet_challenge_1_K5/` -- mismo codigo/pipeline, unica
+diferencia es el bloque `MODEL_CONFIG` de `team_code.py`.
+
 `train_model.py`, `run_model.py`, `helper_code.py`, `channel_table.csv` y el
 `Dockerfile` son las versiones sin editar del repo de ejemplo oficial
 (physionetchallenges/python-example-2026) -- no tocar.

@@ -17,6 +17,7 @@
 ################################################################################
 
 import copy
+import multiprocessing as mp
 import os
 
 import joblib
@@ -95,7 +96,7 @@ def _cached_demographics(demographics_path, patient_id, session_id):
 # el formulario del reto solo pide una URL, sin hash de commit, así que hay
 # ambiguedad real sobre CUANDO clonan). Este repo es el envio K8
 # (K8_bas_caisr_stage_both). El envio K5 (K5_bas_no_demo) vive en el repo
-# hermano TFG_Mates/submission_repo/ -- mismo codigo/pipeline, unica
+# hermano TFG_Mates/Reto/physionet_challenge_1_K5/ -- mismo codigo/pipeline, unica
 # diferencia es este bloque MODEL_CONFIG.
 ################################################################################
 
@@ -128,6 +129,58 @@ _SEED = 42
 
 MODEL_FILENAME = "model.joblib"
 
+# Nº de procesos worker para la extraccion paralela de features en la rama CPU
+# de train_model (ver _extract_worker). Deja 1 core libre para el proceso
+# principal/orquestacion; nunca menos de 1.
+_N_EXTRACT_WORKERS = max(1, (os.cpu_count() or 1) - 1)
+
+
+################################################################################
+#
+# Extraccion paralela de features (solo rama CPU de train_model) -- ver nota en
+# train_model(). En GPU un solo proceso ya satura el encoder, así que esa rama
+# sigue 100% secuencial (sin tocar, ya validada); en CPU, con 96h de limite y
+# datasets de miles de pacientes, un bucle serial deja 15/16 vCPUs ociosos todo
+# el tiempo -- motivo real de un timeout de entrenamiento ya observado sin GPU.
+#
+################################################################################
+
+def _init_extract_worker(bas_channels_lower, rename_rules):
+    """Inicializador de cada proceso worker del Pool: carga el encoder SleepFM
+    UNA VEZ POR PROCESO (no una vez por paciente) y fija torch a 1 hilo -- si
+    cada uno de los N workers usara todos los cores para BLAS a la vez se
+    pisarian entre si (oversubscription) y se perderia el paralelismo que se
+    busca al repartir pacientes entre procesos."""
+    global _worker_encoder, _worker_samples_per_chunk, _worker_bas_channels_lower, _worker_rename_rules
+    torch.set_num_threads(1)
+    _worker_encoder, _worker_samples_per_chunk = load_encoder(torch.device("cpu"))
+    _worker_bas_channels_lower = bas_channels_lower
+    _worker_rename_rules = rename_rules
+
+
+def _extract_worker(task):
+    """Un paciente, ejecutado dentro de un proceso worker del Pool. Nunca
+    lanza -- una excepcion de un paciente concreto no debe tumbar el Pool
+    entero -- devuelve ("ok", (bas_pooled, caisr, label, age, sex)) o
+    ("skip", motivo), mismo criterio de descarte que la rama secuencial."""
+    data_folder, site_id, patient_id, session_id, demographics_path = task
+    try:
+        feats = _extract_features(data_folder, site_id, patient_id, session_id,
+                                   _worker_encoder, _worker_samples_per_chunk,
+                                   _worker_bas_channels_lower, torch.device("cpu"),
+                                   _worker_rename_rules)
+        if feats is None:
+            return patient_id, "skip", "sin EDF/BAS reconocible"
+        bas_pooled, caisr = feats
+        label = _cached_label(demographics_path, patient_id)
+        demo = _cached_demographics(demographics_path, patient_id, session_id)
+        age = load_age(demo)
+        age = 0.0 if np.isnan(age) else age
+        sex = 1.0 if load_sex(demo) == "Female" else 0.0
+        return patient_id, "ok", (bas_pooled, caisr, float(label), age, sex)
+    except Exception as e:
+        return patient_id, "skip", str(e)
+
 
 ################################################################################
 #
@@ -151,6 +204,15 @@ def train_model(data_folder, model_folder, verbose):
     sobre el 100% tras el early-stopping) -- decision deliberada para mantener
     el pipeline simple y de bajo riesgo; con mas tiempo se podria reentrenar
     sobre el 100% con el nº de epochs encontrado en el split interno.
+
+    Extraccion de features: en GPU, secuencial (un proceso ya satura el
+    encoder). En CPU, en paralelo con un Pool de _N_EXTRACT_WORKERS procesos
+    (ver _extract_worker) -- con datasets de miles de pacientes y el limite de
+    96h del reto, un bucle serial deja la mayoria de los vCPUs disponibles
+    ociosos (timeout de entrenamiento ya observado sin GPU en un dataset de
+    ~6000 pacientes). Se usa Pool.imap (NO imap_unordered) para conservar el
+    mismo orden que produce find_patients() -- el split interno 85/15 de mas
+    abajo depende de ese orden para ser reproducible con _SEED fija.
     """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -165,41 +227,77 @@ def train_model(data_folder, model_folder, verbose):
     channel_groups = load_channel_groups()
     bas_channels_lower = {c.lower() for c in channel_groups["BAS"]}
     rename_rules = load_channel_rename_rules(CHANNEL_TABLE_PATH)
-    encoder, samples_per_chunk = load_encoder(device)
-
-    if verbose:
-        print(f"Encoder SleepFM cargado en {device}. Extrayendo features de {len(patient_metadata_list)} pacientes...")
 
     X_bas, X_demo, X_caisr, y_list, ages = [], [], [], [], []
     n_skipped = 0
-    pbar = tqdm(patient_metadata_list, disable=not verbose, desc="Extrayendo features")
-    for record in pbar:
-        patient_id = record[HEADERS["bids_folder"]]
-        site_id = record[HEADERS["site_id"]]
-        session_id = record[HEADERS["session_id"]]
-        try:
-            feats = _extract_features(data_folder, site_id, patient_id, session_id,
-                                       encoder, samples_per_chunk, bas_channels_lower, device, rename_rules)
-            if feats is None:
-                n_skipped += 1
-                continue
-            bas_pooled, caisr = feats
-            label = _cached_label(demographics_path, patient_id)
-            demo = _cached_demographics(demographics_path, patient_id, session_id)
-            age = load_age(demo)
-            age = 0.0 if np.isnan(age) else age
-            sex = 1.0 if load_sex(demo) == "Female" else 0.0
-        except Exception as e:
-            n_skipped += 1
-            if verbose:
-                tqdm.write(f"  Skip {patient_id}: {e}")
-            continue
 
-        X_bas.append(bas_pooled)
-        X_demo.append([age, sex] if DEMO_DIM > 0 else [])
-        X_caisr.append(caisr)
-        y_list.append(float(label))
-        ages.append(age)
+    if device.type == "cuda":
+        # Un solo proceso ya satura la GPU -- camino secuencial original, sin
+        # tocar (ya validado en un envio real con GPU).
+        encoder, samples_per_chunk = load_encoder(device)
+        if verbose:
+            print(f"Encoder SleepFM cargado en {device}. Extrayendo features de {len(patient_metadata_list)} pacientes...")
+
+        pbar = tqdm(patient_metadata_list, disable=not verbose, desc="Extrayendo features")
+        for record in pbar:
+            patient_id = record[HEADERS["bids_folder"]]
+            site_id = record[HEADERS["site_id"]]
+            session_id = record[HEADERS["session_id"]]
+            try:
+                feats = _extract_features(data_folder, site_id, patient_id, session_id,
+                                           encoder, samples_per_chunk, bas_channels_lower, device, rename_rules)
+                if feats is None:
+                    n_skipped += 1
+                    continue
+                bas_pooled, caisr = feats
+                label = _cached_label(demographics_path, patient_id)
+                demo = _cached_demographics(demographics_path, patient_id, session_id)
+                age = load_age(demo)
+                age = 0.0 if np.isnan(age) else age
+                sex = 1.0 if load_sex(demo) == "Female" else 0.0
+            except Exception as e:
+                n_skipped += 1
+                if verbose:
+                    tqdm.write(f"  Skip {patient_id}: {e}")
+                continue
+
+            X_bas.append(bas_pooled)
+            X_demo.append([age, sex] if DEMO_DIM > 0 else [])
+            X_caisr.append(caisr)
+            y_list.append(float(label))
+            ages.append(age)
+    else:
+        # Sin GPU: reparte la extraccion entre _N_EXTRACT_WORKERS procesos
+        # (ver nota en el docstring de train_model). _demographics_df() se
+        # ceba aqui en el proceso principal para que, con fork (Linux, el
+        # arranque por defecto de multiprocessing y el que usa el Docker del
+        # reto), los workers hijos hereden el cache ya calentado en vez de
+        # releer el CSV cada uno por su cuenta.
+        _demographics_df(demographics_path)
+        if verbose:
+            print(f"Sin GPU: extrayendo features de {len(patient_metadata_list)} pacientes "
+                  f"con {_N_EXTRACT_WORKERS} procesos en paralelo...")
+
+        tasks = [
+            (data_folder, r[HEADERS["site_id"]], r[HEADERS["bids_folder"]], r[HEADERS["session_id"]], demographics_path)
+            for r in patient_metadata_list
+        ]
+        with mp.Pool(processes=_N_EXTRACT_WORKERS, initializer=_init_extract_worker,
+                     initargs=(bas_channels_lower, rename_rules)) as pool:
+            results = tqdm(pool.imap(_extract_worker, tasks, chunksize=1),
+                            total=len(tasks), disable=not verbose, desc="Extrayendo features")
+            for patient_id, status, payload in results:
+                if status == "skip":
+                    n_skipped += 1
+                    if verbose:
+                        tqdm.write(f"  Skip {patient_id}: {payload}")
+                    continue
+                bas_pooled, caisr, label, age, sex = payload
+                X_bas.append(bas_pooled)
+                X_demo.append([age, sex] if DEMO_DIM > 0 else [])
+                X_caisr.append(caisr)
+                y_list.append(label)
+                ages.append(age)
 
     if verbose:
         why = "sin EDF/BAS reconocible" + (" o sin anotaciones CAISR utilizables" if _NEEDS_STAGE else "")
@@ -474,6 +572,14 @@ def _train_head(X_tr, y_tr, X_val, y_val, ages_val, device, verbose):
     Adam + CosineAnnealingLR, BCE con pos_weight, early-stopping sobre la media
     movil-3 de age_conditioned_auroc (warmup=10, patience=25, max_epochs=90).
     Devuelve (best_state_dict, best_val_probs)."""
+    # _SEED fija train_test_split (arriba, en train_model) pero NO el RNG global
+    # de torch -- sin esto, la inicializacion de build_head(), el shuffling de
+    # iterate_batches() (torch.randperm) y el dropout salen de una semilla no
+    # controlada (entropia del SO al arrancar el proceso), y dos llamadas a
+    # train_model() con el MISMO data_folder producen cabezas y probabilidades
+    # distintas -- confirmado empiricamente: dos entrenamientos identicos dieron
+    # p.ej. 0.35 y 0.05 para el mismo paciente.
+    torch.manual_seed(_SEED)
     model = build_head(IN_DIM, MODEL_CONFIG["hidden_dims"], MODEL_CONFIG["dropout"]).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=MODEL_CONFIG["lr"], weight_decay=MODEL_CONFIG["weight_decay"])
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=_MAX_EPOCHS, eta_min=1e-6)
